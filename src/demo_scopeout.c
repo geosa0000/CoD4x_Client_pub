@@ -21,6 +21,8 @@
 static cvar_t *demo_scopeOutOnRechamber;
 static cvar_t *demo_scopeOutTime;
 static cvar_t *demo_rechamberWeapState;
+static cvar_t *demo_scopeOutDebug;
+static int lastWeapState = -1;
 
 static float shownFrac   = 0.0f;
 static int   lastServerTime = -1;
@@ -38,6 +40,8 @@ static int   wasModified[32];
 
 void CL_DemoScopeOut_Register(void)
 {
+	demo_scopeOutDebug = Cvar_RegisterBool("demo_scopeOutDebug", qfalse, 0,
+		"Print weaponstate changes and aim fraction while playing a demo");
 	demo_scopeOutOnRechamber = Cvar_RegisterBool("demo_scopeOutOnRechamber", qtrue, 0,
 		"In demos, scope out of ADS while the weapon is rechambering");
 	demo_scopeOutTime = Cvar_RegisterInt("demo_scopeOutTime", 120, 1, 2000, 0,
@@ -84,6 +88,11 @@ void CL_DemoScopeOut_Apply(void)
 		return;
 	}
 	lastServerTime = cl.snap.serverTime;
+
+	if (demo_scopeOutDebug && demo_scopeOutDebug->boolean && ps->weaponstate != lastWeapState) {
+		Com_Printf(CON_CHANNEL_CLIENT, "scopeout: weaponstate %d -> %d  aim %.2f\n", lastWeapState, ps->weaponstate, real);
+	}
+	lastWeapState = ps->weaponstate;
 
 	/* outside a rechamber, leave the demo's own aim (and aim-in time) untouched */
 	if (ps->weaponstate != demo_rechamberWeapState->integer) {
