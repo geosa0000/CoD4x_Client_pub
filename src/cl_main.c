@@ -99,10 +99,6 @@ cvar_t *cl_vehDriverViewHeightMin;
 cvar_t *cl_vehDriverViewHeightMax;
 cvar_t *cl_demoplaying;
 cvar_t *cl_lastdemo;
-cvar_t *cg_hidePlayer;
-cvar_t *cg_hidePlayerMode;
-static void CL_HidePlayer_List_f( void );
-extern const char *CG_Demo_GetPlayerName( int clientNum );
 //Server cvar
 cvar_t *g_gametype;
 cvar_t *cl_replacementDlList;
@@ -978,6 +974,9 @@ void CL_DiscordShutdown(){
 
 void RunImageChecks();
 
+void CL_DemoScopeOut_Register(void);
+void CL_DemoScopeOut_Apply(void);
+
 void CL_InitOnceForAllClients(){
 
   #define cl_initOnce_unknown1 *((int*)(cl_initOnce_unknown1_ADDR))
@@ -1006,6 +1005,7 @@ void CL_InitOnceForAllClients(){
   cl_showServerCommands = Cvar_RegisterBool("cl_showServerCommands", 0, 0, "Enable debugging information for server commands");
   cl_showSend = Cvar_RegisterBool("cl_showSend", 0, 0, "Enable debugging information for sent commands");
   cl_showTimeDelta = Cvar_RegisterBool("cl_showTimeDelta", 0, 0, "Enable debugging information for time delta");
+  CL_DemoScopeOut_Register();
   cl_freezeDemo = Cvar_RegisterBool("cl_freezeDemo", 0, 0, "cl_freezeDemo is used to lock a demo in place for single frame advances");
   cl_activeAction = Cvar_RegisterString("activeAction", "", 0, "Action to execute in first frame");
   cl_avidemo = Cvar_RegisterInt("cl_avidemo", 0, 0, 0x7fffffff, 0, "AVI demo frames per second");
@@ -1041,8 +1041,6 @@ void CL_InitOnceForAllClients(){
   cl_password = Cvar_RegisterString("password", "", 2, "password");
   cl_nextdemo = Cvar_RegisterString("nextdemo", "", 0, "The next demo to play");
   cl_lastdemo = Cvar_RegisterString("lastdemo", "", CVAR_ROM, "The last demo played");
-  cg_hidePlayer = Cvar_RegisterString("cg_hidePlayer", "", 0, "Exact name of a player to hide during demo playback (see cg_listPlayers)");
-  cg_hidePlayerMode = Cvar_RegisterInt("cg_hidePlayerMode", 0, 0, 2, 0, "How cg_hidePlayer hides: 0 = invisible and moved away, 1 = invisible only, 2 = moved away only");
   Cvar_RegisterBool("hud_enable", 1, 1, "Enable the HUD display");
   Cvar_RegisterBool("cg_blood", 1, 1, "Show blood");
   cl_demoplaying = Cvar_RegisterBool("cl_demoplaying", qfalse, CVAR_ROM, "State of demo playback");
@@ -1060,7 +1058,6 @@ void CL_InitOnceForAllClients(){
   Cmd_AddCommand("cmd", CL_ForwardToServer_f);
   Cmd_AddCommand("configstrings", CL_Configstrings_f);
   Cmd_AddCommand("clientinfo", CL_Clientinfo_f);
-  Cmd_AddCommand("cg_listPlayers", CL_HidePlayer_List_f);
   Cmd_AddCommand("vid_restart", CL_Vid_Restart_WithClNvidiaCleanup_f);
   Cmd_AddCommand("snd_restart", CL_Snd_Restart_f);
   Cmd_AddCommand("disconnect", CL_Disconnect_f);
@@ -7366,240 +7363,6 @@ void CL_ConfigstringModified( void ) {
 
 /*
 =====================
-cg_hidePlayer (demo playback only)
-
-  cg_listPlayers          prints every player in the demo (exact names)
-  cg_hidePlayer "<name>"  hides that player (exact name; colour codes in the
-                          name may be left out)
-  cg_hidePlayerMode <n>   0 = invisible + moved out of the map (default)
-                          1 = invisible only
-                          2 = moved out of the map only
-
-Entity deltas in the snapshot stream are XOR-coded against the previous
-entity state, so the parsed entity ring must never be edited permanently.
-Every edit is therefore remembered and undone right before the next
-snapshot is parsed; the cgame only ever sees the edited copy.
-=====================
-*/
-#define HIDEPLAYER_MAX_TRACKED 256
-#define HIDEPLAYER_RING_SIZE ((int)(sizeof(cl.parseEntities) / sizeof(cl.parseEntities[0])))
-#define HIDEPLAYER_VOID_Z -30000.0f
-
-typedef struct {
-	int absIndex;	// running index into cl.parseEntities (not wrapped)
-	int eType;	// original entity type
-	float posZ;	// original height
-} hiddenEntity_t;
-
-static hiddenEntity_t hiddenEntities[HIDEPLAYER_MAX_TRACKED];
-static int numHiddenEntities;
-static char hidePlayerReported[64];	// last cg_hidePlayer value we told the user about
-static int hidePlayerState;
-
-static void CL_HidePlayer_Reset( void )
-{
-	numHiddenEntities = 0;
-	hidePlayerReported[0] = '\0';
-	hidePlayerState = 0;
-}
-
-static void CL_HidePlayer_Restore( void )
-{
-	int i;
-
-	for ( i = 0; i < numHiddenEntities; i++ )
-	{
-		int abs = hiddenEntities[i].absIndex;
-		entityState_t *es;
-
-		// slot already recycled by a newer snapshot, or stale from a previous map/demo
-		if ( abs > cl.parseEntitiesNum || cl.parseEntitiesNum - abs >= HIDEPLAYER_RING_SIZE )
-		{
-			continue;
-		}
-		es = &cl.parseEntities[abs & ( HIDEPLAYER_RING_SIZE - 1 )];
-		es->eType = hiddenEntities[i].eType;
-		es->lerp.pos.trBase[2] = hiddenEntities[i].posZ;
-	}
-	numHiddenEntities = 0;
-}
-
-// exact comparison against the name as sent by the server, or against
-// the same name with its colour codes removed
-static qboolean CL_HidePlayer_NameMatches( const char *clientName, const char *wanted )
-{
-	char a[32], b[64];
-
-	if ( !clientName[0] || !wanted[0] )
-	{
-		return qfalse;
-	}
-
-	if ( strcmp( clientName, wanted ) == 0 )
-	{
-		return qtrue;
-	}
-
-	Q_strncpyz( a, clientName, sizeof( a ) );
-	Q_strncpyz( b, wanted, sizeof( b ) );
-	Q_CleanStr( a );
-	Q_CleanStr( b );
-
-	return a[0] && strcmp( a, b ) == 0;
-}
-
-// entity type of the entity with this number in the current snapshot, or -1
-static int CL_HidePlayer_EntityType( int number )
-{
-	int j;
-
-	for ( j = 0; j < cl.snap.numEntities; j++ )
-	{
-		entityState_t *es = &cl.parseEntities[( cl.snap.parseEntitiesNum + j ) & ( HIDEPLAYER_RING_SIZE - 1 )];
-
-		if ( es->number == number )
-		{
-			return es->eType;
-		}
-	}
-	return -1;
-}
-
-static void CL_HidePlayer_List_f( void )
-{
-	int i, found = 0;
-	char clean[32] = "name";
-
-	if ( !clc.demoplaying )
-	{
-		Com_Printf( CON_CHANNEL_DONT_FILTER, "cg_listPlayers: only available while a demo is playing\n" );
-		return;
-	}
-
-	Com_Printf( CON_CHANNEL_DONT_FILTER, "Snapshot: valid=%d, %d entities, %d client states\n", cl.snap.valid, cl.snap.numEntities, cl.snap.numClients );
-	Com_Printf( CON_CHANNEL_DONT_FILTER, "Players in this demo (copy a name exactly into cg_hidePlayer):\n" );
-
-	for ( i = 0; i < 64; i++ )
-	{
-		const char *name = CG_Demo_GetPlayerName( i );
-		int etype;
-
-		if ( !name )
-		{
-			continue;
-		}
-
-		Q_strncpyz( clean, name, sizeof( clean ) );
-		Q_CleanStr( clean );
-		etype = CL_HidePlayer_EntityType( i );
-
-		if ( etype < 0 )
-		{
-			Com_Printf( CON_CHANNEL_DONT_FILTER, "  client %2d  \"%s\"  (no entity in snapshot)%s\n", i, clean,
-				( cg_hidePlayer && CL_HidePlayer_NameMatches( name, cg_hidePlayer->string ) ) ? "   <- selected" : "" );
-		}
-		else
-		{
-			Com_Printf( CON_CHANNEL_DONT_FILTER, "  client %2d  \"%s\"  (entity type %d)%s\n", i, clean, etype,
-				( cg_hidePlayer && CL_HidePlayer_NameMatches( name, cg_hidePlayer->string ) ) ? "   <- selected" : "" );
-		}
-		found++;
-	}
-
-	Com_Printf( CON_CHANNEL_DONT_FILTER, "%d player(s). Example: cg_hidePlayer %s\n", found, clean );
-}
-
-static void CL_HidePlayer_Apply( void )
-{
-	int c, j, hiddenNow = 0, matchedClient = -1;
-	int mode;
-
-	if ( !clc.demoplaying || !cg_hidePlayer || cg_hidePlayer->string[0] == '\0' )
-	{
-		hidePlayerReported[0] = '\0';
-		hidePlayerState = 0;
-		return;
-	}
-
-	if ( !cl.snap.valid )
-	{
-		return;
-	}
-
-	mode = cg_hidePlayerMode ? cg_hidePlayerMode->integer : 0;
-
-	for ( c = 0; c < 64; c++ )
-	{
-		const char *name = CG_Demo_GetPlayerName( c );
-
-		if ( !name || !CL_HidePlayer_NameMatches( name, cg_hidePlayer->string ) )
-		{
-			continue;
-		}
-		matchedClient = c;
-
-		for ( j = 0; j < cl.snap.numEntities; j++ )
-		{
-			int abs = cl.snap.parseEntitiesNum + j;
-			entityState_t *es = &cl.parseEntities[abs & ( HIDEPLAYER_RING_SIZE - 1 )];
-
-			if ( !( ( es->eType == ET_PLAYER && es->number == c ) ||
-				( es->eType == ET_PLAYER_CORPSE && es->clientNum == c ) ) )
-			{
-				continue;
-			}
-
-			if ( numHiddenEntities >= HIDEPLAYER_MAX_TRACKED )
-			{
-				return;
-			}
-
-			hiddenEntities[numHiddenEntities].absIndex = abs;
-			hiddenEntities[numHiddenEntities].eType = es->eType;
-			hiddenEntities[numHiddenEntities].posZ = es->lerp.pos.trBase[2];
-			numHiddenEntities++;
-
-			if ( mode != 2 )
-			{
-				es->eType = ET_INVISIBLE;
-			}
-			if ( mode != 1 )
-			{
-				es->lerp.pos.trBase[2] = HIDEPLAYER_VOID_Z;
-			}
-			hiddenNow++;
-		}
-	}
-
-	// tell the user once per value what happened
-	// (state 1 = a problem was printed, state 2 = "hiding" was printed)
-	if ( strcmp( hidePlayerReported, cg_hidePlayer->string ) != 0 )
-	{
-		Q_strncpyz( hidePlayerReported, cg_hidePlayer->string, sizeof( hidePlayerReported ) );
-		hidePlayerState = 0;
-	}
-
-	if ( hiddenNow && hidePlayerState != 2 )
-	{
-		Com_Printf( CON_CHANNEL_DONT_FILTER, "cg_hidePlayer: hiding \"%s\" (client %d)\n", cg_hidePlayer->string, matchedClient );
-		hidePlayerState = 2;
-	}
-	else if ( !hiddenNow && hidePlayerState == 0 )
-	{
-		if ( matchedClient >= 0 )
-		{
-			Com_Printf( CON_CHANNEL_DONT_FILTER, "cg_hidePlayer: found \"%s\" (client %d) but there is no player entity for him in the current snapshot (%d entities)\n", cg_hidePlayer->string, matchedClient, cl.snap.numEntities );
-		}
-		else
-		{
-			Com_Printf( CON_CHANNEL_DONT_FILTER, "cg_hidePlayer: no player named \"%s\" found right now, use cg_listPlayers to see the exact names\n", cg_hidePlayer->string );
-		}
-		hidePlayerState = 1;
-	}
-}
-
-/*
-=====================
 CL_ParseServerMessage
 =====================
 */
@@ -7681,9 +7444,8 @@ void CL_ParseServerMessage( msg_t *compressmsg ) {
 				break;
 
 			case svc_snapshot:
-				CL_HidePlayer_Restore();
 				CL_ParseSnapshot( msg );
-				CL_HidePlayer_Apply();
+				CL_DemoScopeOut_Apply();
 				break;
 
 			case svc_download:
@@ -7789,7 +7551,6 @@ void CL_PlayDemo( const char* arg, qboolean timedemo, qboolean longpath ) {
     }
 
 	CL_Disconnect( );
-	CL_HidePlayer_Reset();
 
 	// *(int*)0xCB199A8 = 1;
 	//Looking in .iwd files for it
