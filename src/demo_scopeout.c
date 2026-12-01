@@ -25,6 +25,17 @@ static cvar_t *demo_rechamberWeapState;
 static float shownFrac   = 0.0f;
 static int   lastServerTime = -1;
 
+/*
+ * Snapshots are delta coded against an older snapshot in cl.snapshots[].  A
+ * field that did not change is NOT resent, it is inherited from that base.
+ * So if we overwrite fWeaponPosFrac in the stored snapshot, the fake value is
+ * inherited by following snapshots and the scope never comes back.
+ * We therefore remember the demo's real value for each snapshot and undo the
+ * inheritance when a snapshot is parsed.
+ */
+static float realFrac[32];
+static int   wasModified[32];
+
 void CL_DemoScopeOut_Register(void)
 {
 	demo_scopeOutOnRechamber = Cvar_RegisterBool("demo_scopeOutOnRechamber", qtrue, 0,
@@ -40,14 +51,30 @@ void CL_DemoScopeOut_Apply(void)
 {
 	playerState_t *ps = &cl.snap.ps;
 	float real, step;
-	int dt;
+	int dt, idx, baseIdx;
 
 	if (!clc.demoplaying || !demo_scopeOutOnRechamber || !demo_scopeOutOnRechamber->boolean)
 		return;
 	if (!cl.snap.valid)
 		return;
 
+	idx = cl.snap.messageNum & 31;
 	real = ps->fWeaponPosFrac;
+
+	/* field inherited unchanged from a base we modified -> use the base's real value */
+	if (cl.snap.deltaNum >= 0) {
+		baseIdx = cl.snap.deltaNum & 31;
+		if (wasModified[baseIdx] &&
+		    cl.snapshots[baseIdx].messageNum == cl.snap.deltaNum &&
+		    real == cl.snapshots[baseIdx].ps.fWeaponPosFrac)
+			real = realFrac[baseIdx];
+	}
+
+	realFrac[idx] = real;
+	wasModified[idx] = 0;
+	ps->fWeaponPosFrac = real;
+	cl.snapshots[idx].ps.fWeaponPosFrac = real;
+
 	dt = cl.snap.serverTime - lastServerTime;
 
 	/* new demo, seek backwards, or first snapshot: restart from the real value */
@@ -70,6 +97,9 @@ void CL_DemoScopeOut_Apply(void)
 	if (shownFrac > real)
 		shownFrac = real;
 
-	ps->fWeaponPosFrac = shownFrac;
-	cl.snapshots[cl.snap.messageNum & 31].ps.fWeaponPosFrac = shownFrac;
+	if (shownFrac != real) {
+		wasModified[idx] = 1;
+		ps->fWeaponPosFrac = shownFrac;
+		cl.snapshots[idx].ps.fWeaponPosFrac = shownFrac;
+	}
 }
