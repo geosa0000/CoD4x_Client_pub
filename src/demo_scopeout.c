@@ -2,14 +2,14 @@
  * demo_scopeout.c - demo playback only.
  *
  * While the viewed player's weapon is in the "rechamber" state (bolt cycle
- * after a shot), force the ADS fraction towards 0 so the weapon scopes out,
- * then let it scope back in once the rechamber is over (if the demo player
- * is still holding aim).  The .dm_1 file is not modified, this is applied to
+ * after a shot), force the ADS fraction towards 0 so the weapon scopes out.
+ * Once the rechamber is over the demo's own aim value is used again, so the
+ * normal aim-in time is not modified.  The .dm_1 file is not modified, this is applied to
  * every snapshot right after it is parsed.
  *
  * Dvars:
  *   demo_scopeOutOnRechamber  1/0   enable (default 1)
- *   demo_scopeOutTime         ms    time for a full scope out/in (default 120)
+ *   demo_scopeOutTime         ms    time for the scope out (default 120)
  *   demo_rechamberWeapState   int   weaponstate value that means rechambering
  *                                   (default 6 = WEAPON_RECHAMBERING)
  */
@@ -30,7 +30,7 @@ void CL_DemoScopeOut_Register(void)
 	demo_scopeOutOnRechamber = Cvar_RegisterBool("demo_scopeOutOnRechamber", qtrue, 0,
 		"In demos, scope out of ADS while the weapon is rechambering");
 	demo_scopeOutTime = Cvar_RegisterInt("demo_scopeOutTime", 120, 1, 2000, 0,
-		"Milliseconds for a full scope out / scope in during rechamber");
+		"Milliseconds for the scope out during rechamber");
 	demo_rechamberWeapState = Cvar_RegisterInt("demo_rechamberWeapState", 6, 0, 64, 0,
 		"weaponstate value that is treated as rechambering (6 = WEAPON_RECHAMBERING)");
 }
@@ -39,7 +39,7 @@ void CL_DemoScopeOut_Register(void)
 void CL_DemoScopeOut_Apply(void)
 {
 	playerState_t *ps = &cl.snap.ps;
-	float real, target, step;
+	float real, step;
 	int dt;
 
 	if (!clc.demoplaying || !demo_scopeOutOnRechamber || !demo_scopeOutOnRechamber->boolean)
@@ -58,22 +58,17 @@ void CL_DemoScopeOut_Apply(void)
 	}
 	lastServerTime = cl.snap.serverTime;
 
-	if (ps->weaponstate == demo_rechamberWeapState->integer)
-		target = 0.0f;
-	else
-		target = real;
+	/* outside a rechamber, leave the demo's own aim (and aim-in time) untouched */
+	if (ps->weaponstate != demo_rechamberWeapState->integer) {
+		shownFrac = real;
+		return;
+	}
 
+	/* during a rechamber, ease the aim down to 0 (scope out) */
 	step = (float)dt / (float)demo_scopeOutTime->integer;
-	if (shownFrac < target)
-		shownFrac = min(shownFrac + step, target);
-	else
-		shownFrac = max(shownFrac - step, target);
-
-	/* never show more aim than the demo actually had */
+	shownFrac = max(shownFrac - step, 0.0f);
 	if (shownFrac > real)
 		shownFrac = real;
-	if (shownFrac < 0.0f)
-		shownFrac = 0.0f;
 
 	ps->fWeaponPosFrac = shownFrac;
 	cl.snapshots[cl.snap.messageNum & 31].ps.fWeaponPosFrac = shownFrac;
