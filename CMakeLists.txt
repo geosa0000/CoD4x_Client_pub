@@ -15,6 +15,7 @@ add_library(cod4x SHARED
     src/bg_items.c
     src/rb_backend.c
     src/cl_main.c
+    src/demo_scopeout.c
     src/pmove.c
     src/xasset_loader.c
     src/xassets/font.c
